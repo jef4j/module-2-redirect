@@ -1,7 +1,5 @@
-# lambda-modules/module-2-redirect/terraform/main.tf
 terraform {
   required_version = ">= 1.0"
-
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -11,17 +9,19 @@ terraform {
 }
 
 provider "aws" {
-  region  = var.aws_region
-  profile = "inferno-bank"
+  region = var.aws_region
 }
 
 
-locals {
-  dynamodb_table_name = "url-shortener-short-urls-dev"
-  dynamodb_table_arn  = "arn:aws:dynamodb:us-east-1:251761522342:table/url-shortener-short-urls-dev"
+data "aws_dynamodb_table" "target_table" {
+  name = "${var.module_1_name}-short-urls-${var.environment}"
+}
 
-  api_gateway_id            = "4sxlb64vig"
-  api_gateway_execution_arn = "arn:aws:execute-api:us-east-1:251761522342:4sxlb64vig"
+data "aws_caller_identity" "current" {}
+
+
+locals {
+  api_execution_arn = "arn:aws:execute-api:${var.aws_region}:${data.aws_caller_identity.current.account_id}:${var.api_gateway_id}"
 }
 
 resource "aws_iam_role" "lambda_role" {
@@ -29,19 +29,14 @@ resource "aws_iam_role" "lambda_role" {
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
-      {
-        Action = "sts:AssumeRole"
-        Effect = "Allow"
-        Principal = {
-          Service = "lambda.amazonaws.com"
-        }
-      }
-    ]
+    Statement = [{
+      Action = "sts:AssumeRole"
+      Effect = "Allow"
+      Principal = { Service = "lambda.amazonaws.com" }
+    }]
   })
 }
 
-# Policy para acceder a DynamoDB (lectura + escritura)
 resource "aws_iam_role_policy" "lambda_dynamodb_policy" {
   name = "${var.project_name}-redirect-dynamodb-policy-${var.environment}"
   role = aws_iam_role.lambda_role.id
@@ -59,67 +54,55 @@ resource "aws_iam_role_policy" "lambda_dynamodb_policy" {
           "dynamodb:UpdateItem"
         ]
         Resource = [
-          local.dynamodb_table_arn,
-          "${local.dynamodb_table_arn}/index/*"
+          data.aws_dynamodb_table.target_table.arn,          # ARN automático
+          "${data.aws_dynamodb_table.target_table.arn}/index/*"
         ]
       }
     ]
   })
 }
 
-# Logs básicos de Lambda
 resource "aws_iam_role_policy_attachment" "lambda_basic_execution" {
   policy_arn = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
   role       = aws_iam_role.lambda_role.name
 }
-
 
 resource "aws_lambda_function" "redirect_lambda" {
   function_name = "${var.project_name}-redirect-${var.environment}"
   role          = aws_iam_role.lambda_role.arn
   handler       = "index.handler"
   runtime       = "nodejs20.x"
-
-  filename         = "${path.module}/../build/redirect-lambda.zip"
-  source_code_hash = filebase64sha256("${path.module}/../build/redirect-lambda.zip")
-
+  filename         = var.lambda_zip_path
+  source_code_hash = filebase64sha256(var.lambda_zip_path)
   timeout     = 10
   memory_size = 256
 
   environment {
     variables = {
-      DYNAMODB_TABLE = local.dynamodb_table_name
+      DYNAMODB_TABLE = data.aws_dynamodb_table.target_table.name # Nombre automático
       NODE_ENV       = var.environment
     }
   }
 }
 
-# Log group explícito (opcional, pero controlas retención)
-resource "aws_cloudwatch_log_group" "lambda_logs" {
-  name              = "/aws/lambda/${aws_lambda_function.redirect_lambda.function_name}"
-  retention_in_days = 7
-}
-
 resource "aws_apigatewayv2_integration" "lambda_integration" {
-  api_id                 = local.api_gateway_id
+  api_id                 = var.api_gateway_id
   integration_type       = "AWS_PROXY"
   integration_uri        = aws_lambda_function.redirect_lambda.invoke_arn
   integration_method     = "POST"
   payload_format_version = "2.0"
 }
 
-# Ruta GET /{code} -> redirect
 resource "aws_apigatewayv2_route" "redirect_route" {
-  api_id    = local.api_gateway_id
+  api_id    = var.api_gateway_id
   route_key = "GET /{code}"
   target    = "integrations/${aws_apigatewayv2_integration.lambda_integration.id}"
 }
 
-# Permiso para que API Gateway invoque la Lambda
 resource "aws_lambda_permission" "api_gateway_invoke" {
   statement_id  = "AllowAPIGatewayInvokeRedirect"
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.redirect_lambda.function_name
   principal     = "apigateway.amazonaws.com"
-  source_arn    = "${local.api_gateway_execution_arn}/*/*"
+  source_arn    = "${local.api_execution_arn}/*/*"
 }

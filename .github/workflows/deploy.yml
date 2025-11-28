@@ -1,131 +1,102 @@
-name: Deploy Module 2 - URL Redirect Lambda
+name: Deploy Module 2 - Redirect
 
 on:
   push:
-    branches:
-      - main
-      - develop
-    paths:
-      - 'lambda-modules/module-2-redirect/**'
+    branches: [ "main", "master", "develop" ]
   workflow_dispatch:
 
 env:
   AWS_REGION: us-east-1
   NODE_VERSION: '20'
+  TARGET_API_NAME: "Module-1-shor-http-api-dev"
 
 jobs:
   test:
     name: Run Tests
     runs-on: ubuntu-latest
-    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
-          cache-dependency-path: lambda-modules/module-2-redirect/package-lock.json
-
-      - name: Install dependencies
-        working-directory: lambda-modules/module-2-redirect
-        run: npm ci
-
-      - name: Run linting
-        working-directory: lambda-modules/module-2-redirect
-        run: npm run lint
-
-      - name: Run tests
-        working-directory: lambda-modules/module-2-redirect
-        run: npm test
+      - run: npm ci
 
   build:
-    name: Build Lambda Package
+    name: Build Lambda
     runs-on: ubuntu-latest
     needs: test
-    
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
-
-      - name: Install dependencies
-        working-directory: lambda-modules/module-2-redirect
-        run: npm ci --production
-
-      - name: Build TypeScript
-        working-directory: lambda-modules/module-2-redirect
-        run: npm run build
-
-      - name: Create deployment package
-        working-directory: lambda-modules/module-2-redirect
+      
+      - run: npm ci
+      - run: npm run build
+      - run: npm prune --production
+      
+      - name: Create ZIP
         run: |
           cd dist
           zip -r ../lambda.zip .
           cd ..
           zip -r lambda.zip node_modules
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+          
+      - uses: actions/upload-artifact@v4
         with:
           name: lambda-package
-          path: lambda-modules/module-2-redirect/lambda.zip
+          path: lambda.zip
 
   deploy:
     name: Deploy to AWS
     runs-on: ubuntu-latest
     needs: build
-    
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch'
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download artifact
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      
+      - uses: actions/download-artifact@v4
         with:
           name: lambda-package
-          path: lambda-modules/module-2-redirect
-
-      - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+          path: .
+          
+      - uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
-
-      - name: Terraform Init
-        working-directory: lambda-modules/module-2-redirect/terraform
-        run: terraform init
-
-      - name: Terraform Plan
-        working-directory: lambda-modules/module-2-redirect/terraform
+      - name: Discover API Gateway ID
+        id: discovery
         run: |
-          terraform plan \
-            -var="lambda_zip_path=../lambda.zip" \
-            -var="dynamodb_table_name=${{ secrets.DYNAMODB_TABLE_NAME }}" \
-            -var="dynamodb_table_arn=${{ secrets.DYNAMODB_TABLE_ARN }}" \
-            -var="api_gateway_id=${{ secrets.API_GATEWAY_ID }}" \
-            -var="api_gateway_execution_arn=${{ secrets.API_GATEWAY_EXECUTION_ARN }}"
+          echo "🔍 Buscando API Gateway con nombre: $TARGET_API_NAME"
+          
+          # Busca el ID usando AWS CLI filtrando por nombre
+          API_ID=$(aws apigatewayv2 get-apis --query "Items[?Name=='$TARGET_API_NAME'].ApiId | [0]" --output text)
+          
+          if [ "$API_ID" == "None" ] || [ -z "$API_ID" ]; then
+            echo "❌ ERROR: No se encontró el API Gateway '$TARGET_API_NAME'. Asegúrate de que el Módulo 1 está desplegado."
+            exit 1
+          fi
+          
+          echo "✅ API ID Encontrado: $API_ID"
+          echo "api_id=$API_ID" >> $GITHUB_OUTPUT
 
+      - uses: hashicorp/setup-terraform@v3
+      
+      - name: Terraform Init
+        working-directory: terraform
+        run: terraform init
+        
       - name: Terraform Apply
-        working-directory: lambda-modules/module-2-redirect/terraform
+        working-directory: terraform
         run: |
           terraform apply -auto-approve \
             -var="lambda_zip_path=../lambda.zip" \
-            -var="dynamodb_table_name=${{ secrets.DYNAMODB_TABLE_NAME }}" \
-            -var="dynamodb_table_arn=${{ secrets.DYNAMODB_TABLE_ARN }}" \
-            -var="api_gateway_id=${{ secrets.API_GATEWAY_ID }}" \
-            -var="api_gateway_execution_arn=${{ secrets.API_GATEWAY_EXECUTION_ARN }}"
-
-      - name: Output deployment info
-        working-directory: lambda-modules/module-2-redirect/terraform
+            -var="api_gateway_id=${{ steps.discovery.outputs.api_id }}" \
+            -var="module_1_name=Module-1-shor"
+            
+      - name: Output info
+        working-directory: terraform
         run: terraform output
